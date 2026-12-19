@@ -1,0 +1,217 @@
+pipeline {
+
+    agent any
+
+    tools {
+        maven 'maven'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    triggers {
+        pollSCM('H/5 * * * *')
+    }
+
+    environment {
+        DOCKER_IMAGE = 'janardhan543/docker-test'
+
+        APP_IMAGE_TAG = "k8s-${BUILD_NUMBER}"
+
+        NAMESPACE = 'employee-management'
+
+        DEPLOYMENT_NAME = 'employee-app'
+
+        CONTAINER_NAME = 'employee-app'
+
+        DOCKERHUB_CREDENTIALS = 'dockerhub-credentials'
+
+        KUBECONFIG = '/var/lib/jenkins/.kube/config'
+    }
+
+    stages {
+
+        stage('Checkout Source Code') {
+            steps {
+                checkout scm
+
+                sh 'git log -1 --oneline'
+            }
+        }
+
+        stage('Verify Environment') {
+            steps {
+                sh '''
+                    java --version
+                    mvn -version
+                    docker --version
+                    kubectl version --client
+
+                    kubectl get deployments -n "$NAMESPACE"
+
+                    kubectl auth can-i patch deployments \
+                        -n "$NAMESPACE" | grep -qx yes
+                '''
+            }
+        }
+
+        stage('Maven Build and Test') {
+            steps {
+                sh 'mvn clean verify -B --no-transfer-progress'
+            }
+
+            post {
+                always {
+                    junit(
+                        testResults: 'target/surefire-reports/*.xml',
+                        allowEmptyResults: true
+                    )
+                }
+
+                success {
+                    archiveArtifacts(
+                        artifacts: 'target/*.jar',
+                        fingerprint: true
+                    )
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh '''
+                    docker build \
+                        -t "$DOCKER_IMAGE:$APP_IMAGE_TAG" .
+                '''
+            }
+        }
+
+        stage('Push Docker Image') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: "${DOCKERHUB_CREDENTIALS}",
+                        usernameVariable: 'DOCKER_USERNAME',
+                        passwordVariable: 'DOCKER_PASSWORD'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+
+                        export DOCKER_CONFIG="$(mktemp -d)"
+
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        printf '%s' "$DOCKER_PASSWORD" |
+                            docker login \
+                            -u "$DOCKER_USERNAME" \
+                            --password-stdin
+
+                        docker push "$DOCKER_IMAGE:$APP_IMAGE_TAG"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                sh '''
+                    kubectl set image \
+                        deployment/"$DEPLOYMENT_NAME" \
+                        "$CONTAINER_NAME=$DOCKER_IMAGE:$APP_IMAGE_TAG" \
+                        -n "$NAMESPACE"
+                '''
+            }
+        }
+
+        stage('Verify Kubernetes Rollout') {
+            steps {
+                sh '''
+                    kubectl rollout status \
+                        deployment/"$DEPLOYMENT_NAME" \
+                        -n "$NAMESPACE" \
+                        --timeout=300s
+                '''
+            }
+        }
+
+        stage('Verify Application Pods') {
+            steps {
+                sh '''
+                    kubectl get deployments -n "$NAMESPACE"
+
+                    kubectl get pods -n "$NAMESPACE" -o wide
+
+                    kubectl get services -n "$NAMESPACE"
+
+                    kubectl get deployment "$DEPLOYMENT_NAME" \
+                        -n "$NAMESPACE" \
+                        -o jsonpath='{.spec.template.spec.containers[0].image}'
+
+                    echo
+                '''
+            }
+        }
+
+        stage('Verify Monitoring Deployments') {
+            steps {
+                sh '''
+                    kubectl rollout status deployment/prometheus \
+                        -n "$NAMESPACE" --timeout=120s
+
+                    kubectl rollout status deployment/grafana \
+                        -n "$NAMESPACE" --timeout=120s
+                '''
+            }
+        }
+    }
+
+    post {
+
+        success {
+            echo """
+            =====================================
+            KUBERNETES DEPLOYMENT SUCCESSFUL
+            =====================================
+            Application : Employee Management
+            Namespace   : ${NAMESPACE}
+            Build       : ${BUILD_NUMBER}
+            Image       : ${DOCKER_IMAGE}:${APP_IMAGE_TAG}
+            =====================================
+            """
+        }
+
+        failure {
+            sh '''
+                kubectl get pods -n "$NAMESPACE" || true
+
+                kubectl describe deployment "$DEPLOYMENT_NAME" \
+                    -n "$NAMESPACE" || true
+
+                kubectl logs \
+                    -l app=employee-app \
+                    -n "$NAMESPACE" \
+                    --all-containers=true \
+                    --tail=100 || true
+
+                kubectl get events \
+                    -n "$NAMESPACE" \
+                    --sort-by=.metadata.creationTimestamp || true
+            '''
+        }
+
+        always {
+            sh '''
+                docker image prune -f \
+                    --filter "until=168h" || true
+            '''
+
+            echo "Pipeline completed: ${BUILD_NUMBER}"
+        }
+    }
+}
