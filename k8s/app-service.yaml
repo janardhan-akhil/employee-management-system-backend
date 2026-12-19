@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: employee-app
+  namespace: employee-management
+
+spec:
+  type: ClusterIP
+
+  selector:
+    app: employee-app
+
+  ports:
+    - name: http
+      port: 8083
+      targetPort: 8083
+      protocol: TCP
